@@ -1,0 +1,480 @@
+Project NevoStream {
+  database_type: 'PostgreSQL'
+  Note: 'Logical model: auth_db, video_db, and engagement_db are separate databases. External IDs have no cross-service foreign keys. DBML notes describe required PostgreSQL CHECKs and service transactions; the diagram alone does not install them. Guest-like migration and appeal resets after later rejections remain product decisions.'
+}
+
+// AUTH SERVICE (auth_db)
+TableGroup auth_db {
+  users
+  social_identities
+  refresh_tokens
+  user_roles
+  channel_profiles
+  subscriptions
+  subscription_events
+  notification_preferences
+  notifications
+  notification_devices
+  notification_deliveries
+  auth_audit_events
+}
+
+Table users {
+  id uuid [pk]
+  display_name text
+  email text
+  status text [not null]
+  restriction text
+  disabled_at timestamptz
+  created_at timestamptz
+  updated_at timestamptz
+  avatar_asset_url text
+  subscription_is_public boolean [not null, default: false]
+}
+
+Table social_identities {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  provider text [not null]
+  provider_subject text [not null]
+  Indexes {
+    (provider, provider_subject) [unique]
+  }
+}
+
+Table refresh_tokens {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  token_hash text [not null, unique]
+  family_id uuid [not null]
+  expires_at timestamptz [not null]
+  used_at timestamptz
+  revoked_at timestamptz
+  replaced_by uuid
+  Indexes {
+    (id, user_id, family_id) [unique]
+  }
+  Note: 'Rotation must be atomic; a used or revoked token cannot be reused. Replacement must belong to the same user and family.'
+}
+
+Table user_roles {
+  user_id uuid [not null, ref: > users.id]
+  role text [not null]
+  granted_at timestamptz
+  granted_by uuid [ref: > users.id]
+  Indexes {
+    (user_id, role) [pk]
+  }
+}
+
+Table channel_profiles {
+  id uuid [pk]
+  user_id uuid [not null, unique, ref: > users.id]
+  handle text [not null, unique]
+  display_name text [not null]
+  description varchar(1000)
+  handle_changed_at timestamptz
+  banner_asset_url text
+  avatar_asset_url text
+  verified_at timestamptz
+  verified_by uuid [ref: > users.id]
+  Note: 'Normalize handle consistently and enforce the 30-day change limit in Auth. Only authorized staff may set verification.'
+}
+
+Table subscriptions {
+  id uuid [pk]
+  subscriber_id uuid [not null, ref: > users.id]
+  channel_id uuid [not null, ref: > channel_profiles.id]
+  subscribed_at timestamptz [not null]
+  Indexes {
+    (subscriber_id, channel_id) [unique]
+    (channel_id, subscribed_at)
+  }
+}
+
+Table subscription_events {
+  id uuid [pk]
+  subscriber_id uuid [not null, ref: > users.id]
+  channel_id uuid [not null, ref: > channel_profiles.id]
+  action text [not null, note: 'subscribe or unsubscribe']
+  occurred_at timestamptz [not null]
+  Indexes {
+    (channel_id, occurred_at)
+    (subscriber_id, occurred_at)
+  }
+  Note: 'Immutable history for gross joins, leaves, rejoins and period comparisons. Define net versus gross growth and reporting timezone in analytics contract.'
+}
+
+Table notification_preferences {
+  user_id uuid [pk, ref: > users.id]
+  upload boolean [not null, default: true]
+  reply boolean [not null, default: true]
+  mention boolean [not null, default: true]
+  review boolean [not null, default: true]
+  comment boolean [not null, default: true]
+  milestone boolean [not null, default: true]
+  push boolean [not null, default: false]
+  weekly_email_digest boolean [not null, default: false]
+}
+
+Table notifications {
+  id uuid [pk]
+  recipient_id uuid [not null, ref: > users.id]
+  type text [not null]
+  title text [not null]
+  body text
+  target_link text
+  read_at timestamptz
+  created_at timestamptz
+  event_key text [not null, unique, note: 'Idempotency key for in-app creation']
+  version_id uuid [note: 'External Video version ID for review links']
+  Indexes {
+    (recipient_id, read_at, created_at)
+  }
+}
+
+Table notification_devices {
+  id uuid [pk]
+  user_id uuid [not null, ref: > users.id]
+  token_hash text [not null, unique]
+  provider text [not null]
+  registered_at timestamptz [not null]
+  revoked_at timestamptz
+  Note: 'Revoke on logout or reassignment. Raw provider token storage must be encrypted and restricted if needed for delivery.'
+}
+
+Table notification_deliveries {
+  id uuid [pk]
+  notification_id uuid [not null, ref: > notifications.id]
+  device_id uuid [ref: > notification_devices.id]
+  channel text [not null, note: 'push or email digest']
+  status text [not null]
+  attempt_count integer [not null, default: 0]
+  last_attempt_at timestamptz
+  delivered_at timestamptz
+  Indexes {
+    (notification_id, device_id, channel) [unique]
+  }
+  Note: 'Use reliable handoff, retries and current device ownership checks; provider acceptance is not proof of display.'
+}
+
+Table auth_audit_events {
+  id uuid [pk]
+  actor_user_id uuid [note: 'External Auth user ID or null for system']
+  subject_user_id uuid [not null, ref: > users.id]
+  action text [not null, note: 'Role, restriction, status or verification change']
+  details jsonb
+  occurred_at timestamptz [not null]
+}
+
+Ref: refresh_tokens.(replaced_by, user_id, family_id) > refresh_tokens.(id, user_id, family_id)
+
+// VIDEO & MODERATION SERVICE (video_db)
+TableGroup video_db {
+  videos
+  video_versions
+  video_files
+  upload_sessions
+  video_assets
+  categories
+  tags
+  version_tags
+  moderation_reviews
+  version_status_history
+  video_reports
+  appeals
+  video_view_events
+  viewing_progress
+  video_bookmarks
+}
+
+Table videos {
+  id uuid [pk]
+  owner_user_id uuid [not null, note: 'External Auth user ID']
+  channel_id uuid [not null, note: 'External Auth channel ID']
+  active_version_id uuid [note: 'Must reference an approved version of this video']
+  visibility text [not null]
+  published_at timestamptz
+  deleted_at timestamptz
+  latest_submission_id uuid [note: 'Current candidate version ID; approval must compare and swap this ID']
+  Indexes {
+    (visibility, published_at)
+    (owner_user_id, published_at)
+    (channel_id, published_at)
+  }
+  Note: 'Publish transaction must verify same-video candidate, processed media, AI pass, admin approval and eligible rating. Public reads recheck active approved version and account eligibility. Keep prior active version public during replacement review.'
+}
+
+Table video_versions {
+  id uuid [pk]
+  video_id uuid [not null, ref: > videos.id]
+  version_no integer [not null]
+  title varchar(100) [not null]
+  description text
+  rating text [not null]
+  category_id uuid [not null, ref: > categories.id]
+  status text [not null]
+  file_id uuid [ref: > video_files.id]
+  submitted_at timestamptz
+  approved_at timestamptz
+  rejection_code text
+  rejection_explanation text
+  rejection_policy_link text
+  selected_thumbnail_asset_id uuid
+  Indexes {
+    (video_id, version_no) [unique]
+    (video_id, id) [unique]
+    (id, file_id) [unique]
+    (category_id, status)
+  }
+  Note: 'Freeze submitted title, description, rating, category, tags, selected thumbnail bytes and file identity. Edits create a new version; only AI-passed versions can enter admin review. CHECK version_no > 0, nonblank title, rating IN (3+,7+,13+,16+,18+) and supported status. Reuse processed file only for metadata edits.'
+}
+
+Table video_files {
+  id uuid [pk]
+  library_id text [not null]
+  video_guid text [not null]
+  original_filename text [not null]
+  mime_type text [not null]
+  bytes bigint [not null, note: 'Maximum 4 GB; confirm decimal versus binary before migration']
+  duration numeric(12,3) [note: 'Maximum 3600 seconds']
+  width_px integer
+  height_px integer
+  processing_status text [not null]
+  processed_at timestamptz
+  Indexes {
+    (library_id, video_guid) [unique]
+  }
+  Note: 'CHECK mime_type = video/mp4, bytes > 0 and within agreed 4 GB bound, duration > 0 and <= 3600, dimensions > 0 when known. Only processed files may be attached to submitted versions.'
+}
+
+Table upload_sessions {
+  id uuid [pk]
+  version_id uuid [not null]
+  file_id uuid [not null]
+  owner_user_id uuid [not null, note: 'External Auth user ID']
+  status text [not null]
+  expires_at timestamptz [not null]
+  webhook_id text
+  created_at timestamptz [not null]
+  cancelled_at timestamptz
+  completed_at timestamptz
+  Indexes {
+    webhook_id [unique]
+  }
+  Note: 'Composite foreign key must match the version file. Verify Bunny webhook authentication; deduplicate and reject stale events. Client/Bunny own binary transfer, progress and resumable state.'
+}
+
+Table video_assets {
+  id uuid [pk]
+  version_id uuid [not null, ref: > video_versions.id]
+  type text [not null]
+  bunny_url text [not null]
+  language text
+  metadata jsonb
+  content_hash text [note: 'Immutable hash of reviewed image bytes']
+  selected_at timestamptz
+  Indexes {
+    (version_id, id) [unique]
+  }
+  Note: 'Selected thumbnail must belong to this version. Freeze content hash and storage object after submission.'
+}
+
+Table categories {
+  id uuid [pk]
+  slug text [not null, unique]
+  name text [not null]
+  display_order integer
+}
+
+Table tags {
+  id uuid [pk]
+  slug text [not null, unique]
+  name text [not null]
+  display_order integer
+}
+
+Table version_tags {
+  version_id uuid [not null, ref: > video_versions.id]
+  tag_id uuid [not null, ref: > tags.id]
+  Indexes {
+    (version_id, tag_id) [pk]
+  }
+}
+
+Table moderation_reviews {
+  id uuid [pk]
+  version_id uuid [not null, ref: > video_versions.id]
+  stage text [not null, note: 'AI or admin']
+  result text [not null]
+  findings jsonb
+  actor_user_id uuid [note: 'External Auth user ID']
+  reason text
+  decided_at timestamptz [not null]
+  Note: 'Immutable decision for version_id submitted snapshot. AI pass precedes admin approval; approval transaction checks latest_submission_id.'
+}
+
+Table version_status_history {
+  id uuid [pk]
+  version_id uuid [not null, ref: > video_versions.id]
+  from_status text
+  to_status text [not null]
+  reason text
+  actor_user_id uuid [note: 'External Auth user ID']
+  occurred_at timestamptz
+}
+
+Table video_reports {
+  id uuid [pk]
+  video_id uuid [not null, ref: > videos.id]
+  reporter_user_id uuid [note: 'External Auth user ID']
+  reason text [not null]
+  detail varchar(300)
+  status text [not null]
+}
+
+Table appeals {
+  id uuid [pk]
+  version_id uuid [not null, ref: > video_versions.id]
+  submitter_user_id uuid [not null, note: 'External Auth user ID']
+  reason text [not null, note: '20 to 500 characters']
+  decision text
+  rejected_review_id uuid [not null, ref: > moderation_reviews.id]
+  submitted_at timestamptz [not null]
+  decided_at timestamptz
+  Note: 'CHECK char_length(reason) BETWEEN 20 AND 500. Authenticated owner and rejected outcome required. One-appeal-across-versions policy needs product resolution per AGENTS.md.'
+}
+
+Table video_view_events {
+  id uuid [pk]
+  video_id uuid [not null, ref: > videos.id]
+  user_id uuid [note: 'External Auth user ID']
+  session_id text [note: 'Untrusted session ID']
+  watch_seconds numeric(12,3) [not null]
+  source text
+  occurred_at timestamptz
+  event_key text [not null, unique]
+  country_code varchar(2)
+  city text
+  selected_viewing_level text
+  subscriber_at_event boolean
+  version_id uuid [ref: > video_versions.id]
+  Indexes {
+    (video_id, occurred_at)
+    (user_id, occurred_at)
+    (occurred_at, selected_viewing_level)
+  }
+  Note: 'watch_seconds is incremental watched time. Deduplicate event_key; define view qualification, out-of-order handling, retention, timezone, unknown geography and topic snapshot before analytics release.'
+}
+
+Table viewing_progress {
+  user_id uuid [not null, note: 'External Auth user ID']
+  video_id uuid [not null, ref: > videos.id]
+  version_id uuid [not null, ref: > video_versions.id]
+  position numeric(12,3) [not null]
+  completed boolean [not null]
+  watched_at timestamptz [not null]
+  update_sequence bigint [not null, note: 'Monotonic per user/video to reject stale device writes while permitting rewind']
+  Indexes {
+    (user_id, video_id) [pk]
+  }
+  Note: 'Progress belongs to a version. On replacement activation reset or switch to the new version; reject old-version and out-of-order writes.'
+}
+
+Table video_bookmarks {
+  user_id uuid [not null, note: 'External Auth user ID']
+  video_id uuid [not null, ref: > videos.id]
+  created_at timestamptz [not null]
+  Indexes {
+    (user_id, video_id) [pk]
+  }
+}
+
+Ref: videos.(id, active_version_id) > video_versions.(video_id, id)
+Ref: videos.(id, latest_submission_id) > video_versions.(video_id, id)
+Ref: upload_sessions.(version_id, file_id) > video_versions.(id, file_id)
+Ref: video_versions.(id, selected_thumbnail_asset_id) > video_assets.(version_id, id)
+
+// ENGAGEMENT SERVICE (engagement_db): external Auth/Video IDs have no cross-service FK.
+TableGroup engagement_db {
+  video_likes
+  engagement_counts
+  comments
+  comment_likes
+  comment_like_counts
+  comment_reports
+  comment_moderation
+}
+
+Table video_likes {
+  id uuid [pk]
+  video_id uuid [not null, note: 'External Video ID']
+  user_id uuid [note: 'External Auth user ID']
+  guest_session_id text [note: 'Untrusted frontend-managed guest ID; validate length and format']
+  created_at timestamptz
+  Indexes {
+    (video_id, user_id) [unique]
+    (video_id, guest_session_id) [unique]
+  }
+  Note: 'PostgreSQL CHECK ((user_id IS NOT NULL) <> (guest_session_id IS NOT NULL)) AND (guest_session_id IS NULL OR length(btrim(guest_session_id)) > 0). Idempotent likes/counts required. Guest-to-user merging is deferred pending product decision in AGENTS.md.'
+}
+
+Table engagement_counts {
+  video_id uuid [pk, note: 'External Video ID']
+  like_count bigint [not null, default: 0]
+  comment_count bigint [not null, default: 0]
+  updated_at timestamptz
+  Note: 'CHECK like_count >= 0 AND comment_count >= 0; reconcile counts with source rows under retries.'
+}
+
+Table comments {
+  id uuid [pk]
+  video_id uuid [not null, note: 'External Video ID']
+  user_id uuid [not null, note: 'External Auth user ID']
+  parent_comment_id uuid
+  content text [not null]
+  created_at timestamptz [not null]
+  deleted_at timestamptz
+  edited_at timestamptz
+  Indexes {
+    (video_id, id) [unique]
+    (video_id, parent_comment_id, created_at)
+  }
+  Note: 'Parent link must use (video_id,parent_comment_id) to prevent cross-video replies. CHECK parent_comment_id IS NULL OR parent_comment_id <> id. Parentage and video_id immutable; allow only one reply level. Moderator removal must not return removed content.'
+}
+
+Table comment_likes {
+  user_id uuid [not null, note: 'External Auth user ID; guests cannot like comments until product rule exists']
+  comment_id uuid [not null, ref: > comments.id]
+  created_at timestamptz [not null]
+  Indexes {
+    (user_id, comment_id) [pk]
+  }
+}
+
+Table comment_like_counts {
+  comment_id uuid [pk, ref: > comments.id]
+  like_count bigint [not null, default: 0]
+  updated_at timestamptz [not null]
+  Note: 'CHECK like_count >= 0; update idempotently with comment_likes.'
+}
+
+Table comment_reports {
+  id uuid [pk]
+  comment_id uuid [not null, ref: > comments.id]
+  reporter_user_id uuid [note: 'External Auth user ID']
+  reason text [not null]
+  detail text
+  status text [not null]
+}
+
+Table comment_moderation {
+  id uuid [pk]
+  comment_id uuid [not null, ref: > comments.id]
+  moderator_user_id uuid [not null, note: 'External Auth user ID']
+  action text [not null]
+  reason text [not null]
+  created_at timestamptz
+}
+
+Ref: comments.(video_id, parent_comment_id) > comments.(video_id, id)

@@ -19,8 +19,8 @@ The backend consists of three independently deployable services:
 | Database | PostgreSQL |
 | ORM | SQLAlchemy |
 | Migrations | Alembic |
-| Authentication | Firebase Authentication |
-| Token verification | Firebase Admin SDK |
+| Authentication | Direct Apple and Google sign-in |
+| Token verification | Provider public keys and Auth-issued JWTs |
 | Video storage and delivery | Bunny |
 | AI moderation | AI moderation model |
 | Message broker | RabbitMQ |
@@ -39,13 +39,14 @@ Use the agreed technology stack. Do not introduce additional infrastructure with
 
 Responsible for:
 
-- Firebase ID token verification.
-- Mapping Firebase identities to internal users.
+- Apple and Google sign-in verification.
+- Internal user accounts and NevoStream JWTs.
 - User profile management.
 - Roles and permissions.
 - Account status and restrictions.
 - Administrative user management.
 - Channel profiles, subscriptions, subscription privacy, notification preferences and inbox records. These FSD capabilities remain within the three-service architecture; Auth owns their user-facing state.
+- Subscriber join/leave history, notification device registrations and delivery attempts, and attributable account/role/verification audit events.
 
 ### Video & Moderation Service
 
@@ -60,7 +61,7 @@ Responsible for:
 - AI moderation.
 - Admin approval and rejection.
 - Video visibility and publishing.
-- Discovery feeds, search, viewing-level filtering, reports, appeals, view events, and creator analytics.
+- Discovery feeds, search, viewing-level filtering, reports, appeals, bookmarks, playback events, viewing progress, and creator analytics.
 
 ### Engagement Service
 
@@ -72,6 +73,7 @@ Responsible for:
 - Like and comment counts.
 - Authenticated and guest interactions.
 - Comment reports and moderation.
+- Comment likes and their counts.
 
 Each service owns its application code, database, API, and migrations.
 
@@ -153,35 +155,31 @@ Do not create a mandatory repository layer. Keep database operations in service 
 
 ## 4. Authentication
 
-Firebase Authentication handles user authentication on the frontend.
+The target system uses Apple and Google directly for sign-in. The Auth Service verifies their credentials, manages users and issues NevoStream JWTs. Firebase and other authentication brokers are not part of the target system.
 
-### Authentication Flow
+### Sign-in steps
 
-1. Frontend authenticates users using Firebase, including Google and Apple sign-in offered by the FSD.
-2. Firebase returns an ID token.
-3. Frontend sends the token to the backend:
+1. The frontend starts Apple or Google sign-in and sends the resulting credential to an Auth endpoint over HTTPS.
+2. Auth verifies the credential with the provider's public keys. If the flow returns an authorization code, Auth exchanges it with the provider using server-side credentials.
+3. Auth finds or creates the internal user, checks that the account is active and issues NevoStream access and refresh credentials.
+4. The frontend sends `Authorization: Bearer <nevostream_access_token>` on protected requests. Provider credentials are only for sign-in; they must not grant direct access to Video or Engagement APIs.
 
-```http
-Authorization: Bearer <firebase_id_token>
-```
+### Verify Apple and Google credentials
 
-4. Backend verifies the token using Firebase Admin SDK.
-5. Auth Service resolves the Firebase UID to an internal application user.
-6. Backend uses the internal user ID for application operations.
+- Configure the correct client IDs, origins and redirect URLs for each environment. Keep provider secrets and Apple private keys on the server.
+- Check the provider signature, issuer, intended client ID (`aud`), expiry and issue time. Check the sign-in `nonce` when used. Allow only expected signing algorithms and handle provider key rotation.
+- For redirect/code flows, use short-lived, single-use `state` and `nonce` values tied to the initiating session. Use PKCE where supported. Check Google's callback CSRF token when using its POST callback.
+- Identify an account by the verified provider `sub`, stored as a unique `(provider, provider_subject)` link to an internal user. Email can change and must not be used to merge accounts automatically.
+- Link Apple and Google identities to the same user only through an explicit, authenticated account-linking flow. Apple may return the user's name only once and may use a private relay email; allow profile completion later.
 
-### Requirements
+### Issue and check NevoStream tokens
 
-- Verify Firebase ID tokens before trusting authenticated identities.
-- Validate token authenticity and expiration.
-- Create or resolve internal user records as appropriate.
-- Manage roles, permissions, and account status in the Auth Service.
-- Never trust a client-provided Firebase UID as authentication.
-- Use trusted identity propagation between services.
-- Authenticate internal service-to-service requests.
-
-Do not implement backend email/password authentication, custom Google OAuth, custom login tokens, or refresh-token management.
-
-The existing repository still has a single-service auth prototype with email/password and custom JWT endpoints. Inspect and preserve its current API contracts until an explicit migration replaces them with the target Firebase flow. Do not present the target three-service architecture as already implemented.
+- Only Auth issues NevoStream JWTs. Use short-lived access tokens with internal user ID (`sub`), issuer, audience, issue time, not-before time, expiry, unique ID and token type.
+- Every protected service checks the JWT signature, fixed allowed algorithm, key ID and required claims. Reject expired tokens, provider tokens and refresh tokens as access tokens. Protect and rotate signing keys; share verification material only with trusted services.
+- Define refresh-token lifetime. Store only unique hashed refresh credentials or identifiers in Auth-owned persistent storage. Rotation must stay within the same user and token family, reject replay/revoked tokens, handle concurrent refresh deterministically, and support logout and account-disable revocation.
+- Auth owns account deletion tombstones and propagates disable/delete events to Video and Engagement. Revoke refresh families and invalidate status caches; public content reads must recheck trusted account eligibility until propagation completes. Audit staff role, restriction, verification, and status changes with an attributable actor.
+- Check current account status and permissions from trusted Auth state or a short-lived cache with invalidation. Auth owns roles, permissions and restrictions. Authenticate internal service calls; never trust client-supplied identity headers.
+- Rate-limit sign-in, refresh and linking. Restrict CORS, protect cookie-based flows against CSRF, and never log tokens, authorization codes or secrets.
 
 ---
 
@@ -218,13 +216,13 @@ Enforce database uniqueness for:
 
 Add a database constraint to ensure exactly one identity field is populated.
 
-The FSD says guest likes should sync after sign-in, while the initial architecture excludes guest-to-user like migration. Keep guest likes separate until the product rule, identity linking, and duplicate handling are decided; do not claim automatic sync is implemented.
+Signing in alone does not merge likes. When the signed-in user taps Like on a video, the frontend may send its current guest session ID; Engagement derives `user_id` from the verified JWT, never from a client-supplied user ID. If that guest ID liked the same video, convert the guest like to a user like. If both likes already exist, retain one user like and remove the guest duplicate. Make the operation atomic and idempotent, including count changes. The guest ID remains an untrusted continuity claim; validate and rate-limit it.
 
 ---
 
 ## 6. Video Upload and Bunny Integration
 
-Validate MP4, maximum 4 GB, and maximum 60 minutes. Submission requires a processed upload, nonempty title of at most 100 characters, category, and content rating; description and generated/custom thumbnails are optional. Authorize image uploads without storing image bytes in PostgreSQL.
+Validate MP4, maximum 4,000,000,000 bytes (decimal 4 GB), and maximum 60 minutes. Submission requires a processed upload, nonempty title of at most 100 characters, category, and content rating; description and generated/custom thumbnails are optional. Authorize image uploads without storing image bytes in PostgreSQL.
 
 Bunny handles video storage, processing, and delivery.
 
@@ -254,6 +252,7 @@ Videos are uploaded directly from the frontend to Bunny.
 - Failed uploads must not replace an existing active video version.
 - Handle duplicate webhook notifications safely.
 - Do not trust frontend completion requests as proof of successful Bunny processing.
+- Match each upload session's file to its version and verify owner before attachment. The frontend supplies the original filename and upload progress/resumable state; Bunny confirms file metadata, duration, resolution and processing. The Video Service authorizes cancellation and rejects stale callbacks or invalid status transitions. Pause/resume/cancel behavior belongs to each supported client and Bunny transfer flow. A separate webhook-event table is not required.
 
 Keep upload lifecycle management within the Video Service.
 
@@ -261,7 +260,7 @@ Keep upload lifecycle management within the Video Service.
 
 ## 7. Video Versioning and Approval Workflow
 
-The Video Service must maintain video versions so that updates do not interrupt access to an already approved video.
+The Video Service maintains immutable submitted versions. Metadata edits keep the old approved version public during review; replacement-file review hides public access until approval or explicit admin restoration.
 
 ### Initial Video Upload
 
@@ -281,28 +280,28 @@ Only an approved version can be published.
 When a customer updates an already approved video:
 
 1. Create a new video version for the updated content.
-2. Upload the new media to Bunny.
-3. Attach the successfully processed file to the new version.
+2. For file replacement, upload new media to Bunny; metadata-only edits may reuse the existing processed file.
+3. Attach the successfully processed file to a replacement version.
 4. Send the new version through the same AI moderation and admin approval workflow.
-5. Keep the previously approved version active and accessible while the new version is being reviewed.
+5. Keep the previously approved version as the active approved snapshot. During metadata review it remains public; during file-replacement review public access is hidden.
 6. If the new version passes AI moderation and receives admin approval, make it the active version.
 7. Retain the previous version according to the project's version-retention policy.
 
-If the new version fails AI moderation or is rejected by an admin, it must not replace the active version.
+If the new version fails AI moderation or is rejected by an admin, it must not replace the active version. A failed file-replacement review leaves the video hidden until an admin explicitly restores visibility.
 
-Metadata or thumbnail edits to a published video also require a reviewable candidate; they may reuse the processed file. File replacement requires a fresh upload and full review. The FSD's replacement-file warning says the video is hidden during review, conflicting with this section's approved-version continuity rule and the FSD's metadata-edit text. Keep the active approved version public during review unless product owners explicitly change that rule. Review-time examples are expectations, not guarantees.
+Metadata or thumbnail edits to a published video require a new reviewable version and may reuse the processed file. File replacement requires a fresh upload and full review. Freeze submitted title, description, rating, tags, selected thumbnail bytes/storage identity, and file identity. Keep immutable AI/admin decisions, actors, decision times, and structured public rejection code, explanation, and policy link. Approval must check the latest intended submission before atomic activation; an old decision cannot approve a newer candidate. Review-time examples are expectations, not guarantees.
 
 ### Mandatory Versioning Rules
 
 - Maintain a clear distinction between a video and its versions.
 - Track which version is currently active.
-- Keep the previously approved version accessible until its replacement is approved.
+- Keep the previously approved snapshot active during review; expose it publicly during metadata review and hide public access during file-replacement review.
 - Do not expose pending or rejected versions to normal users.
 - Only an approved version can become active.
 - Switching the active version must be atomic.
 - Updating video metadata must not unintentionally replace the active media version.
 - Ensure playback and video detail APIs resolve the active approved version.
-- Do not delete or invalidate the existing active version when a new version is created.
+- Do not delete or invalidate the existing approved snapshot when a new version is created.
 
 ### Moderation Order
 
@@ -325,7 +324,7 @@ Use statuses that clearly represent the workflow:
 
 Use only the statuses needed by the implementation. Enforce valid status transitions in backend business logic.
 
-Expose owner-only processing/review/published/rejected status and rejection reasons in My Videos. Support editing and confirmed deletion. Keep moderation reports, admin decision reasons, actors, and timestamps. A rejected video can be appealed once with a reason of 20–500 characters; clarify whether a later rejected version resets the one-appeal limit before implementing that edge case.
+Expose owner-only processing/review/published/rejected status and rejection reasons in My Videos. Support editing and confirmed deletion. Keep moderation reports, admin decision reasons, actors, and timestamps. An authenticated owner may submit one appeal per permanent video, including across later rejected versions, with a 20–500-character reason. Bind it to an eligible, exact rejected review outcome; retain appeal decision, reason, and timestamps. Reject concurrent duplicates and ineligible appeals.
 
 ---
 
@@ -361,11 +360,11 @@ Validate comment ownership before editing or deleting.
 
 Use a parent-comment relationship for replies.
 
-Guests cannot comment or reply. Record moderator removals and reasons. Define reply depth before allowing threads beyond a parent comment.
+Guests cannot comment, reply, or like comments. Enforce same-video parentage and prevent self-parenting. Allow one reply level, and keep comment owner, video, and parent immutable after creation. Soft deletion or moderator removal preserves the thread without revealing removed text; record moderator removals and reasons. Comment creation time and unique authenticated comment likes support comment age and counts.
 
 ### Reports
 
-Video reports require one reason: inappropriate content, spam, hate speech, violence, copyright infringement, or other. Optional detail is limited to 300 characters. Comment reports require one reason: spam, harassment/bullying, hate speech, violence/threats, inappropriate content, or other. Keep reporter identity private and restrict moderator access. Guest sign-in for video reports is marked “To Be Confirmed” in the FSD; settle that rule and the comment-report rule before implementation.
+Video reports require one reason: inappropriate content, spam, hate speech, violence, copyright infringement, or other. Optional detail is limited to 300 characters. Comment reports require one reason: spam, harassment/bullying, hate speech, violence/threats, inappropriate content, or other. Only signed-in users may submit either report. Keep reporter identity private and restrict moderator access.
 
 ---
 
@@ -395,6 +394,8 @@ Initially, use one RDS instance with three separate logical databases:
 - Use external IDs such as `user_id` and `video_id` to reference records owned by other services.
 - Use APIs or events when information from another service is required.
 - Do not use a shared database superuser for application connections.
+- Use the DBML as the target logical schema, not as proof that SQL constraints or services have been implemented. Generate required UUIDs and UTC timestamps in application services, and enforce DBML checks, composite relationships, uniqueness, and status transitions in migrations and owning service transactions.
+- Validate supported statuses and the five ratings, nonblank required fields, positive measurements, and the decimal upload limit. Add query indexes based on real feed, search, notification, comment, subscriber, and analytics queries; review telemetry retention and staging query plans against agreed latency targets.
 
 Separate logical databases provide logical ownership, not complete physical isolation.
 
@@ -490,13 +491,15 @@ Organize endpoints by service responsibility.
 
 ### Auth Service
 
+- Apple and Google sign-in, NevoStream token refresh and logout.
 - User profile.
 - User account.
 - Permissions.
 - Administrative user management.
 - Channel profiles and handle availability. Require display name; limit channel description to 1,000 characters and handle changes to once per 30 days.
 - Subscriptions, unsubscribes, subscribed-channel feeds, suggested creators, subscriber counts/growth, and public-only subscriber lists. Private subscribers count toward totals but their identities are hidden.
-- Notification preferences and authenticated inbox: unread state, mark-one-read, mark-all-read, and target links. Preferences cover new uploads, replies, mentions, review updates, comments on owned videos, milestones, push, and weekly email digest. External delivery needs configured providers and consent.
+- Subscriptions retain join/leave history. Gross joins include rejoins, net growth is joins minus leaves, and new subscribers are distinct users whose first join to that channel is in the period. Use UTC 7/28/90-day periods and equal preceding comparison periods.
+- Notification preferences and authenticated inbox: unread state, mark-one-read, mark-all-read, and version-specific target links. Preferences cover new uploads, replies, mentions, review updates, comments on owned videos, milestones, push, and weekly email digest. Default switches must be non-null. Use FCM for push; bind encrypted device tokens to the authenticated current user, revoke on logout/rotation/reassignment, and deduplicate in-app creation and delivery attempts. The email digest provider is under planning and delivery also requires consent.
 
 ### Video Service
 
@@ -515,6 +518,7 @@ Organize endpoints by service responsibility.
 - Viewing levels `3+`, `7+`, `13+`, `16+`, and `18+`. Enforce the selected maximum on feeds, search, details, and playback. Client device authentication for `18+` does not replace a trusted server age-gating policy.
 - Public video reads resolve only the active approved version and include title, description, thumbnail, duration, rating, channel, views, publication time, and Bunny playback data.
 - Video reports, appeals, owner-only My Videos, and creator analytics.
+- Authenticated video bookmarks, unique per user/video.
 
 ### Engagement Service
 
@@ -523,13 +527,16 @@ Organize endpoints by service responsibility.
 - Comments and replies.
 - Comment editing and deletion.
 - Engagement counts.
+- Authenticated comment likes and comment-like counts.
 - Comment reports and moderator actions.
 
 The FSD leaves endpoint URLs, payloads, and response samples blank. Design and document contracts for new capabilities; do not treat screen copy or examples as API schemas. Player controls, offline UI, and locally stored guest history belong to the client.
 
 ### Analytics and viewing data
 
-Record view/watch-progress events with defined deduplication, privacy, and retention rules to support continue-watching and creator analytics. Analytics need 7/28/90-day and lifetime ranges; previous-period comparisons; views, watch time, new subscribers, average view duration, and top videos; audience geography, viewing-level distribution and activity; topic watch share and traffic sources. Segment audience/content by subscribers versus all viewers. Define metric semantics and export format before implementation.
+Bunny supplies displayed views, watch time, and average view duration. For 7/28/90-day UTC ranges, use Bunny statistics and equal-length previous periods. For Lifetime, cumulative Bunny video-detail totals are sufficient; no lifetime historical chart or previous-period comparison is required. Sum each distinct Bunny file GUID once across a permanent video's versions so metadata-only versions cannot double-count a file. A separate Bunny statistics-interval table is not required.
+
+Video Service playback-start and incremental-progress events supply audience country/city, selected viewing level, traffic source, subscriber status at event time, topic attribution, activity heatmaps, and continue-watching. Deduplicate starts and progress samples, reject out-of-order sequences, retain unknown values explicitly, and freeze topic attribution at event time. Subscriber percentage of views uses distinct first-party playback starts by subscribers divided by all distinct first-party playback starts in the same period; label it separately from Bunny view totals. Define event privacy, retention, and export format before implementation. Continue-watching progress is bound to the viewed version and ordered across devices; replacement starts fresh and old-file writes are rejected, while a newer deliberate rewind is retained.
 
 ---
 
@@ -581,8 +588,10 @@ Configuration categories include:
 - Application environment.
 - Service URLs.
 - PostgreSQL connection strings.
-- Firebase Admin SDK configuration.
+- Apple and Google client IDs, redirect URLs and server-side credentials.
+- NevoStream JWT signing keys, issuer, audiences and token lifetimes.
 - Bunny credentials.
+- FCM push credentials and device-token encryption keys. Email provider configuration remains under planning.
 - AI moderation provider configuration.
 - Redis connection.
 - RabbitMQ connection.
@@ -599,7 +608,7 @@ Keep secrets server-side.
 
 Apply these requirements across all services:
 
-- Verify Firebase ID tokens.
+- Verify Apple and Google credentials at sign-in and NevoStream JWTs on protected requests.
 - Enforce role-based authorization.
 - Authenticate internal service communication.
 - Validate resource ownership.
@@ -625,10 +634,10 @@ Test important business workflows and failure cases.
 
 ### Auth Service
 
-- Valid and invalid Firebase tokens.
-- Expired tokens.
-- User identity resolution.
-- Permission checks.
+- Valid, invalid and expired Apple and Google credentials.
+- Wrong signature, issuer, audience, nonce, state and callback CSRF token.
+- Provider identity resolution and account-linking conflicts.
+- Access-token verification, refresh rotation/reuse, logout, disabled accounts and permission checks.
 
 ### Video Service
 
@@ -641,23 +650,27 @@ Test important business workflows and failure cases.
 - Prevention of admin approval before AI moderation passes.
 - Initial video approval.
 - Updating an approved video.
-- Previous approved version remains accessible during review.
+- Previous approved version remains public during metadata review; file replacement hides public access.
 - Rejected new version does not replace the active version.
+- Rejected file replacement remains hidden until explicit admin restoration.
 - New version becomes active only after admin approval.
 - Active version switching.
+- Immutable reviewed snapshots and thumbnail bytes, latest-submission checks, one appeal per permanent video, version-bound progress, and Bunny/first-party analytics source mapping.
 
 ### Engagement Service
 
 - Authenticated likes.
 - Guest likes.
 - Duplicate like prevention.
+- Guest-like merge only on authenticated Like for the same video, with idempotent count reconciliation.
 - Unlike operations.
 - Comment creation.
 - Reply creation.
 - Ownership validation.
 - Comment editing and deletion.
+- Same-video and self-parent validation, one reply level, comment likes, and removed-text privacy.
 
-Mock external integrations in ordinary unit tests. Do not require live Firebase, Bunny, or AI provider access for unit tests.
+Mock external integrations in ordinary unit tests. Do not require live Apple, Google, Bunny, or AI provider access for unit tests.
 
 ---
 
@@ -688,8 +701,8 @@ Do not rewrite unrelated modules or change existing behavior unnecessarily.
 
 1. Use Auth, Video & Moderation, and Engagement services.
 2. Use FastAPI for backend APIs.
-3. Firebase handles frontend authentication.
-4. Backend verifies Firebase ID tokens.
+3. Apple and Google handle sign-in directly; the target system does not use Firebase.
+4. Auth Service verifies provider credentials and issues NevoStream JWTs.
 5. Frontend manages guest session IDs and their lifecycle.
 6. Guests can like videos using frontend-provided session IDs.
 7. Videos are uploaded directly from the frontend to Bunny.
@@ -697,7 +710,7 @@ Do not rewrite unrelated modules or change existing behavior unnecessarily.
 9. Video Service manages upload metadata, Bunny integration, and webhooks.
 10. Use video versions to manage initial uploads and subsequent updates.
 11. Every new video version must pass AI moderation before admin approval.
-12. The previously approved version remains active while an update is under review.
+12. The previously approved snapshot remains active during review; metadata review leaves it public, while file-replacement review hides public access until approval or explicit admin restoration after failure.
 13. A new version becomes active only after admin approval.
 14. Use AWS RDS PostgreSQL with three logical databases initially.
 15. Each service owns its database and migrations.
@@ -708,5 +721,8 @@ Do not rewrite unrelated modules or change existing behavior unnecessarily.
 20. Do not use AWS S3 for video storage or delivery.
 21. Do not run PostgreSQL inside Docker Compose.
 22. Do not introduce additional services or infrastructure without a clear requirement.
+23. Merge a guest video like only when the signed-in user taps Like for that video and supplies the current frontend guest session ID; derive the user ID from the JWT.
+24. Allow one appeal per permanent video, tied to an exact eligible rejected review, even after later rejected versions.
+25. Use Bunny for displayed views, watch time, and average duration; use first-party playback events for audience segments and progress. FCM is the push provider; the email provider remains under planning.
 
 These instructions are the baseline for all implementation work. Any proposed architectural change must be justified before implementation.

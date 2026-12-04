@@ -1,6 +1,6 @@
 Project NevoStream {
   database_type: 'PostgreSQL'
-  Note: 'Logical model: auth_db, video_db, and engagement_db are separate databases. External IDs have no cross-service foreign keys. DBML notes describe required PostgreSQL CHECKs and service transactions; the diagram alone does not install them. Guest-like migration and appeal resets after later rejections remain product decisions.'
+  Note: 'Target logical model for three separate PostgreSQL databases. External IDs have no cross-service foreign keys. Application services generate UUIDs and required UTC timestamps before insert; optional lifecycle timestamps remain NULL until the event occurs. DBML notes specify migration and service requirements; this file does not install constraints or prove tests. Guest video likes merge on the first authenticated Like for the same video after sign-in, not on sign-in alone. One appeal is allowed per permanent video, including across later rejected versions. Migrations, backfill/rollback plans, target-PostgreSQL tests, telemetry retention policy and representative query plans against agreed latency targets are required for acceptance.'
 }
 
 // AUTH SERVICE (auth_db)
@@ -26,10 +26,12 @@ Table users {
   status text [not null]
   restriction text
   disabled_at timestamptz
-  created_at timestamptz
-  updated_at timestamptz
+  deleted_at timestamptz [note: 'Auth-owned account deletion tombstone until cross-service cleanup is complete']
+  created_at timestamptz [not null]
+  updated_at timestamptz [not null]
   avatar_asset_url text
   subscription_is_public boolean [not null, default: false]
+  Note: 'CHECK status IN (active, disabled, deleted) and nonblank display_name when required by profile completion. Auth owns account status and deletion. Disable/delete revokes refresh families, invalidates status caches and emits authenticated cross-service state changes; Video hides public content and Engagement denies protected writes. Public reads recheck trusted Auth eligibility until propagation is confirmed. Preserve a deletion tombstone until external-ID cleanup is complete; do not use cross-service foreign keys.'
 }
 
 Table social_identities {
@@ -40,6 +42,7 @@ Table social_identities {
   Indexes {
     (provider, provider_subject) [unique]
   }
+  Note: 'CHECK provider IN (apple, google). Identity is keyed by verified provider sub, never merged by email. Auth verifies signature, issuer, audience, expiry, nonce/state and callback CSRF where applicable.'
 }
 
 Table refresh_tokens {
@@ -54,13 +57,13 @@ Table refresh_tokens {
   Indexes {
     (id, user_id, family_id) [unique]
   }
-  Note: 'Rotation must be atomic; a used or revoked token cannot be reused. Replacement must belong to the same user and family.'
+  Note: 'Rotation must lock the token family, atomically mark use and insert replacement, revoke family on reuse and reject expired or revoked credentials. UNIQUE token_hash and same-user/family composite FK prevent ambiguous or cross-account replacement.'
 }
 
 Table user_roles {
   user_id uuid [not null, ref: > users.id]
   role text [not null]
-  granted_at timestamptz
+  granted_at timestamptz [not null]
   granted_by uuid [ref: > users.id]
   Indexes {
     (user_id, role) [pk]
@@ -90,6 +93,7 @@ Table subscriptions {
     (subscriber_id, channel_id) [unique]
     (channel_id, subscribed_at)
   }
+  Note: 'Subscriber identity lists/search include only users.subscription_is_public = true. Counts include all active subscriptions. A subscriber cannot subscribe to their own channel.'
 }
 
 Table subscription_events {
@@ -102,7 +106,7 @@ Table subscription_events {
     (channel_id, occurred_at)
     (subscriber_id, occurred_at)
   }
-  Note: 'Immutable history for gross joins, leaves, rejoins and period comparisons. Define net versus gross growth and reporting timezone in analytics contract.'
+  Note: 'Immutable join/leave history. Gross joins count subscribe events including rejoins; net growth is joins minus leaves. New subscribers means distinct subscriber IDs whose first-ever subscribe event for that channel falls in the period. Use UTC 7/28/90-day windows and equal-length immediately preceding comparison windows; lifetime starts at first event.'
 }
 
 Table notification_preferences {
@@ -115,6 +119,7 @@ Table notification_preferences {
   milestone boolean [not null, default: true]
   push boolean [not null, default: false]
   weekly_email_digest boolean [not null, default: false]
+  Note: 'Map upload, reply, mention, review, comment and milestone event types to the same-named switch for in-app creation; push also requires push=true and a live registered device; weekly digest requires weekly_email_digest=true and email consent. Mark-all-read updates only the authenticated recipient rows.'
 }
 
 Table notifications {
@@ -125,7 +130,7 @@ Table notifications {
   body text
   target_link text
   read_at timestamptz
-  created_at timestamptz
+  created_at timestamptz [not null]
   event_key text [not null, unique, note: 'Idempotency key for in-app creation']
   version_id uuid [note: 'External Video version ID for review links']
   Indexes {
@@ -137,30 +142,32 @@ Table notification_devices {
   id uuid [pk]
   user_id uuid [not null, ref: > users.id]
   token_hash text [not null, unique]
-  provider text [not null]
+  provider text [not null, note: 'FCM push']
   registered_at timestamptz [not null]
   revoked_at timestamptz
-  Note: 'Revoke on logout or reassignment. Raw provider token storage must be encrypted and restricted if needed for delivery.'
+  encrypted_provider_token text [not null, note: 'Encrypted server-side token required for push delivery']
+  Note: 'CHECK provider = FCM. Register only for the authenticated user; when FCM rotates a token, revoke the old registration and bind the new token to the current user. Revoke on logout or reassignment. Resolve current user ownership immediately before sending; never deliver with a revoked token. Keep encryption keys outside the database. Email digest provider is under planning.'
 }
 
 Table notification_deliveries {
   id uuid [pk]
   notification_id uuid [not null, ref: > notifications.id]
   device_id uuid [ref: > notification_devices.id]
+  target_key text [not null, note: 'Stable device ID or digest-recipient/week key']
   channel text [not null, note: 'push or email digest']
   status text [not null]
   attempt_count integer [not null, default: 0]
   last_attempt_at timestamptz
   delivered_at timestamptz
   Indexes {
-    (notification_id, device_id, channel) [unique]
+    (notification_id, channel, target_key) [unique]
   }
-  Note: 'Use reliable handoff, retries and current device ownership checks; provider acceptance is not proof of display.'
+  Note: 'CHECK channel IN (push, email_digest), status IN (pending, sent, failed), attempt_count >= 0. Stable target_key avoids duplicate email rows when device_id is NULL. Use reliable outbox/equivalent handoff, retries, bounded attempts and dead-letter handling. Provider acceptance is not proof of display.'
 }
 
 Table auth_audit_events {
   id uuid [pk]
-  actor_user_id uuid [note: 'External Auth user ID or null for system']
+  actor_user_id uuid [ref: > users.id, note: 'Null only for system actor']
   subject_user_id uuid [not null, ref: > users.id]
   action text [not null, note: 'Role, restriction, status or verification change']
   details jsonb
@@ -169,7 +176,9 @@ Table auth_audit_events {
 
 Ref: refresh_tokens.(replaced_by, user_id, family_id) > refresh_tokens.(id, user_id, family_id)
 
-// VIDEO & MODERATION SERVICE (video_db)
+// VIDEO & MODERATION SERVICE (video_db): Auth user/channel IDs are external and validated through authenticated Auth APIs or trusted events.
+// Bunny Stream statistics reference: https://bunny.net/docs/api-reference/stream/manage-videos/get-video-statistics
+// Bunny Stream lifetime video totals reference: https://bunny.net/docs/api-reference/stream/manage-videos/get-video
 TableGroup video_db {
   videos
   video_versions
@@ -197,12 +206,13 @@ Table videos {
   published_at timestamptz
   deleted_at timestamptz
   latest_submission_id uuid [note: 'Current candidate version ID; approval must compare and swap this ID']
+  replacement_hidden_at timestamptz [note: 'Set when a new file candidate enters review; retain active approved version']
   Indexes {
     (visibility, published_at)
     (owner_user_id, published_at)
     (channel_id, published_at)
   }
-  Note: 'Publish transaction must verify same-video candidate, processed media, AI pass, admin approval and eligible rating. Public reads recheck active approved version and account eligibility. Keep prior active version public during replacement review.'
+  Note: 'CHECK visibility IN (draft, public, private, hidden_pending_replacement). Publish transaction must compare latest_submission_id and verify same-video candidate, ready media, AI pass, admin approval and eligible rating before atomic activation. Public feed/detail/playback recheck active approval, account eligibility and visibility. Metadata edits leave prior active version public. New-file review sets replacement_hidden_at and hides public access; rejection leaves it hidden until an explicit admin restoration action.'
 }
 
 Table video_versions {
@@ -227,7 +237,7 @@ Table video_versions {
     (id, file_id) [unique]
     (category_id, status)
   }
-  Note: 'Freeze submitted title, description, rating, category, tags, selected thumbnail bytes and file identity. Edits create a new version; only AI-passed versions can enter admin review. CHECK version_no > 0, nonblank title, rating IN (3+,7+,13+,16+,18+) and supported status. Reuse processed file only for metadata edits.'
+  Note: 'Freeze submitted title, description, rating, category, tags, selected thumbnail bytes and file identity. Edits create a new version; only AI-passed versions can enter admin review. Admin review and activation cannot bypass AI pass. CHECK version_no > 0, nonblank title, rating IN (3+,7+,13+,16+,18+), status IN (UPLOADING, PROCESSING, AI_MODERATION_PENDING, AI_MODERATION_FAILED, PENDING_ADMIN_APPROVAL, REJECTED, APPROVED, ACTIVE). Reuse processed file only for metadata edits. Only authorized reviewers may change/finalize rating. Feed indexes are shown here; search requires an index matched to the final title/description query and a staging query-plan check.'
 }
 
 Table video_files {
@@ -236,7 +246,7 @@ Table video_files {
   video_guid text [not null]
   original_filename text [not null]
   mime_type text [not null]
-  bytes bigint [not null, note: 'Maximum 4 GB; confirm decimal versus binary before migration']
+  bytes bigint [not null, note: 'Maximum 4,000,000,000 bytes (decimal 4 GB)']
   duration numeric(12,3) [note: 'Maximum 3600 seconds']
   width_px integer
   height_px integer
@@ -245,7 +255,7 @@ Table video_files {
   Indexes {
     (library_id, video_guid) [unique]
   }
-  Note: 'CHECK mime_type = video/mp4, bytes > 0 and within agreed 4 GB bound, duration > 0 and <= 3600, dimensions > 0 when known. Only processed files may be attached to submitted versions.'
+  Note: 'Original filename is supplied by the frontend at authorization and validated as nonblank display metadata. Size and MIME are checked at authorization and confirmed against Bunny processing metadata; duration and resolution come from Bunny after processing. CHECK mime_type = video/mp4, 0 < bytes <= 4000000000, 0 < duration <= 3600, dimensions > 0 when known, processing_status IN (UPLOADING, PROCESSING, PROCESSED, FAILED). Only Bunny-confirmed processed files may be attached to submitted versions; failed uploads cannot replace active media.'
 }
 
 Table upload_sessions {
@@ -255,14 +265,10 @@ Table upload_sessions {
   owner_user_id uuid [not null, note: 'External Auth user ID']
   status text [not null]
   expires_at timestamptz [not null]
-  webhook_id text
   created_at timestamptz [not null]
   cancelled_at timestamptz
   completed_at timestamptz
-  Indexes {
-    webhook_id [unique]
-  }
-  Note: 'Composite foreign key must match the version file. Verify Bunny webhook authentication; deduplicate and reject stale events. Client/Bunny own binary transfer, progress and resumable state.'
+  Note: 'CHECK status IN (AUTHORIZED, UPLOADING, PROCESSING, COMPLETED, FAILED, CANCELLED). Composite FK must match the version file; verify owner before attachment. Frontend/Bunny supply upload progress and resumable transfer state, including pause/resume on supported clients; Video Service authorizes cancellation and records cancelled_at. Backend validates Bunny webhook authentication, locks this session row and applies only valid forward status transitions. Repeated callbacks are no-ops; stale callbacks cannot regress a terminal state or publish content. No webhook event table is required.'
 }
 
 Table video_assets {
@@ -277,7 +283,7 @@ Table video_assets {
   Indexes {
     (version_id, id) [unique]
   }
-  Note: 'Selected thumbnail must belong to this version. Freeze content hash and storage object after submission.'
+  Note: 'CHECK type IN (generated_thumbnail, custom_thumbnail, frame_thumbnail, caption, other). Selected thumbnail must belong to this version. Freeze content hash and Bunny storage object after submission; URL alone is not an immutable snapshot.'
 }
 
 Table categories {
@@ -285,6 +291,7 @@ Table categories {
   slug text [not null, unique]
   name text [not null]
   display_order integer
+  Note: 'Seed Music, Food, Travel, Tech, Filmmaking and Live. All is a filter, not a category row. Category and tag edits do not mutate a submitted version snapshot.'
 }
 
 Table tags {
@@ -311,7 +318,10 @@ Table moderation_reviews {
   actor_user_id uuid [note: 'External Auth user ID']
   reason text
   decided_at timestamptz [not null]
-  Note: 'Immutable decision for version_id submitted snapshot. AI pass precedes admin approval; approval transaction checks latest_submission_id.'
+  Indexes {
+    (version_id, id) [unique]
+  }
+  Note: 'CHECK stage IN (AI, admin) and valid result for stage. Immutable decision for version_id submitted snapshot. AI pass precedes admin approval; approval transaction checks latest_submission_id. Keep actor, reason and decided_at.'
 }
 
 Table version_status_history {
@@ -321,28 +331,31 @@ Table version_status_history {
   to_status text [not null]
   reason text
   actor_user_id uuid [note: 'External Auth user ID']
-  occurred_at timestamptz
+  occurred_at timestamptz [not null]
 }
 
 Table video_reports {
   id uuid [pk]
   video_id uuid [not null, ref: > videos.id]
-  reporter_user_id uuid [note: 'External Auth user ID']
+  reporter_user_id uuid [not null, note: 'External Auth user ID; sign-in required']
   reason text [not null]
   detail varchar(300)
   status text [not null]
+  Note: 'Validate reason against inappropriate content, spam, hate speech, violence, copyright infringement, or other. Guests cannot submit reports. Reporter identity is private.'
 }
 
 Table appeals {
   id uuid [pk]
+  video_id uuid [not null, unique, ref: > videos.id]
   version_id uuid [not null, ref: > video_versions.id]
   submitter_user_id uuid [not null, note: 'External Auth user ID']
   reason text [not null, note: '20 to 500 characters']
-  decision text
-  rejected_review_id uuid [not null, ref: > moderation_reviews.id]
+  status text [not null]
+  decision_reason text
+  rejected_review_id uuid [not null]
   submitted_at timestamptz [not null]
   decided_at timestamptz
-  Note: 'CHECK char_length(reason) BETWEEN 20 AND 500. Authenticated owner and rejected outcome required. One-appeal-across-versions policy needs product resolution per AGENTS.md.'
+  Note: 'CHECK char_length(reason) BETWEEN 20 AND 500 and status IN (pending, accepted, rejected). Authenticated owner and eligible rejected outcome required. UNIQUE(video_id) enforces one appeal across the permanent video identity, including later rejected versions and concurrent submissions. Composite FKs bind the reviewed version and challenged rejection to that same video/version. Preserve the appeal decision, reason, submitted_at and decided_at; rejected content without an eligible review cannot be appealed.'
 }
 
 Table video_view_events {
@@ -352,25 +365,31 @@ Table video_view_events {
   session_id text [note: 'Untrusted session ID']
   watch_seconds numeric(12,3) [not null]
   source text
-  occurred_at timestamptz
+  occurred_at timestamptz [not null]
   event_key text [not null, unique]
+  event_type text [not null, note: 'start or progress']
+  playback_session_id uuid [not null, note: 'One first-party playback attempt; generated by Video Service']
+  event_sequence bigint [not null, note: 'Monotonic within playback session']
   country_code varchar(2)
   city text
   selected_viewing_level text
   subscriber_at_event boolean
-  version_id uuid [ref: > video_versions.id]
+  version_id uuid [not null]
+  category_id_at_event uuid [ref: > categories.id]
+  topic_tags_at_event jsonb [note: 'Frozen tag slugs for historical topic share']
   Indexes {
+    (playback_session_id, event_sequence) [unique]
     (video_id, occurred_at)
     (user_id, occurred_at)
     (occurred_at, selected_viewing_level)
   }
-  Note: 'watch_seconds is incremental watched time. Deduplicate event_key; define view qualification, out-of-order handling, retention, timezone, unknown geography and topic snapshot before analytics release.'
+  Note: 'Bunny Stream supplies displayed views, watch time and average duration. Sum each distinct Bunny file GUID linked to a permanent video once, including prior versions; a metadata-only version reusing a file must not double-count. Use Bunny statistics for 7/28/90-day UTC views and watch time with equal-length preceding comparisons; derive period average duration from Bunny watch time and views. Lifetime metrics use cumulative Bunny Get Video views, totalWatchTime and averageWatchTime; no lifetime trend or previous-period comparison is required. Bunny statistics time series covers only the last year. First-party events here supply country/city, selected viewing level, traffic source, subscriber/all-viewer segment, topic watch-share, weekly activity heatmap and continue-watching; they do not add to Bunny totals. For the FSD percentage of views from subscribers, use distinct first-party start events with subscriber_at_event=true divided by all distinct first-party start events for the same video/period; label this a first-party percentage because it cannot be reconciled exactly to Bunny views. CHECK event_type IN (start, progress), watch_seconds >= 0, event_sequence >= 0 and valid selected_viewing_level. start events have watch_seconds = 0 and at most one start per playback_session_id. Progress watch_seconds is incremental, not cumulative. Deduplicate event_key and playback_session_id/event_sequence; reject out-of-order sequences. Null location, viewing level or subscriber status means unknown; subscriber_at_event is a trusted event-time Auth snapshot, not current membership. Freeze category and tag attribution at event time. Retention and privacy aggregation remain deployment decisions.'
 }
 
 Table viewing_progress {
   user_id uuid [not null, note: 'External Auth user ID']
   video_id uuid [not null, ref: > videos.id]
-  version_id uuid [not null, ref: > video_versions.id]
+  version_id uuid [not null]
   position numeric(12,3) [not null]
   completed boolean [not null]
   watched_at timestamptz [not null]
@@ -378,7 +397,7 @@ Table viewing_progress {
   Indexes {
     (user_id, video_id) [pk]
   }
-  Note: 'Progress belongs to a version. On replacement activation reset or switch to the new version; reject old-version and out-of-order writes.'
+  Note: 'CHECK position >= 0 and update_sequence >= 0. Composite FK binds progress version to video. On replacement activation reset or switch to the new version; reject old-version and out-of-order writes. A newer update_sequence may intentionally rewind position.'
 }
 
 Table video_bookmarks {
@@ -394,8 +413,12 @@ Ref: videos.(id, active_version_id) > video_versions.(video_id, id)
 Ref: videos.(id, latest_submission_id) > video_versions.(video_id, id)
 Ref: upload_sessions.(version_id, file_id) > video_versions.(id, file_id)
 Ref: video_versions.(id, selected_thumbnail_asset_id) > video_assets.(version_id, id)
+Ref: appeals.(video_id, version_id) > video_versions.(video_id, id)
+Ref: appeals.(version_id, rejected_review_id) > moderation_reviews.(version_id, id)
+Ref: video_view_events.(video_id, version_id) > video_versions.(video_id, id)
+Ref: viewing_progress.(video_id, version_id) > video_versions.(video_id, id)
 
-// ENGAGEMENT SERVICE (engagement_db): external Auth/Video IDs have no cross-service FK.
+// ENGAGEMENT SERVICE (engagement_db): external Auth/Video IDs have no cross-service FK. Validate them through authenticated service APIs or trusted events before protected writes.
 TableGroup engagement_db {
   video_likes
   engagement_counts
@@ -411,19 +434,19 @@ Table video_likes {
   video_id uuid [not null, note: 'External Video ID']
   user_id uuid [note: 'External Auth user ID']
   guest_session_id text [note: 'Untrusted frontend-managed guest ID; validate length and format']
-  created_at timestamptz
+  created_at timestamptz [not null]
   Indexes {
     (video_id, user_id) [unique]
     (video_id, guest_session_id) [unique]
   }
-  Note: 'PostgreSQL CHECK ((user_id IS NOT NULL) <> (guest_session_id IS NOT NULL)) AND (guest_session_id IS NULL OR length(btrim(guest_session_id)) > 0). Idempotent likes/counts required. Guest-to-user merging is deferred pending product decision in AGENTS.md.'
+  Note: 'PostgreSQL CHECK ((user_id IS NOT NULL) <> (guest_session_id IS NOT NULL)) AND (guest_session_id IS NULL OR length(btrim(guest_session_id)) > 0). Validate guest ID format and length and rate-limit guest operations. Signing in alone does not merge likes. When the signed-in user taps Like on a video, the request carries the frontend session guest_session_id; Engagement derives user_id from the verified JWT, never from a client-supplied ID. If a guest like exists for that same video and guest ID, convert it to the user like without changing the count. If no guest like exists, create the user like and increment the count. If that user like already exists, leave one user like and remove any matching guest duplicate, decrementing the count once. The backend does not create or expire guest sessions; a guest ID is an untrusted continuity claim. Repeat requests and count updates must be idempotent and atomic.'
 }
 
 Table engagement_counts {
   video_id uuid [pk, note: 'External Video ID']
   like_count bigint [not null, default: 0]
   comment_count bigint [not null, default: 0]
-  updated_at timestamptz
+  updated_at timestamptz [not null]
   Note: 'CHECK like_count >= 0 AND comment_count >= 0; reconcile counts with source rows under retries.'
 }
 
@@ -440,7 +463,7 @@ Table comments {
     (video_id, id) [unique]
     (video_id, parent_comment_id, created_at)
   }
-  Note: 'Parent link must use (video_id,parent_comment_id) to prevent cross-video replies. CHECK parent_comment_id IS NULL OR parent_comment_id <> id. Parentage and video_id immutable; allow only one reply level. Moderator removal must not return removed content.'
+  Note: 'Parent link uses (video_id,parent_comment_id) to prevent cross-video replies. CHECK parent_comment_id IS NULL OR parent_comment_id <> id and nonblank content. user_id, parent_comment_id and video_id are immutable after creation; no reparenting is allowed, so existing replies cannot form cycles. Allow only one reply level. Soft deletion or moderator removal preserves the thread structure but must not return removed content.'
 }
 
 Table comment_likes {
@@ -462,10 +485,11 @@ Table comment_like_counts {
 Table comment_reports {
   id uuid [pk]
   comment_id uuid [not null, ref: > comments.id]
-  reporter_user_id uuid [note: 'External Auth user ID']
+  reporter_user_id uuid [not null, note: 'External Auth user ID; sign-in required']
   reason text [not null]
   detail text
   status text [not null]
+  Note: 'Validate reason against spam, harassment/bullying, hate speech, violence/threats, inappropriate content, or other. Guests cannot submit reports. Reporter identity is private.'
 }
 
 Table comment_moderation {
@@ -474,7 +498,7 @@ Table comment_moderation {
   moderator_user_id uuid [not null, note: 'External Auth user ID']
   action text [not null]
   reason text [not null]
-  created_at timestamptz
+  created_at timestamptz [not null]
 }
 
 Ref: comments.(video_id, parent_comment_id) > comments.(video_id, id)
